@@ -171,4 +171,54 @@ defmodule KeyfobTest do
       :telemetry.detach("kf-test-#{inspect(ref)}")
     end
   end
+
+  describe "the store is not running" do
+    # `Keyfob.Store` declares `get(key()) :: {:ok, value()} | :error`, and
+    # `:ets.lookup/2` raises on a table that does not exist — so the built-in
+    # store used to break its own contract whenever it wasn't running: before
+    # the child starts, between a crash and the supervisor's restart, or in a
+    # host that never added it to a supervision tree.
+    #
+    # Callers cannot be asked to rescue a documented lookup, and they have
+    # nothing better to do with the distinction: "no live entry" and "cannot
+    # reach the store" both mean the token is not actionable.
+    setup do
+      stop_supervised!(Keyfob.Store.ETS)
+      :ok
+    end
+
+    test "get/1 answers :error rather than raising" do
+      assert :error = Keyfob.Store.ETS.get("anything")
+    end
+
+    test "peek/2 reports the request as unavailable rather than raising" do
+      assert {:error, :not_found} = Keyfob.peek("anything")
+    end
+
+    test "consume/2 fails closed" do
+      # Whatever else happens, a store that cannot answer must not sign
+      # anybody in — and it should say so rather than crashing the caller,
+      # which on a web login is a 500 where "this link is invalid or has
+      # expired" is both the honest answer and the same outcome.
+      assert {:error, _} = Keyfob.consume("anything")
+    end
+
+    test "approve/3 reports the request as gone rather than crashing" do
+      assert {:error, _} = Keyfob.approve("anything", "u1")
+    end
+
+    test "deny/2 does not crash" do
+      # `deny/2` is `:ok` for an unknown token by design — the point is that
+      # an unreachable store reaches that answer instead of exiting.
+      assert :ok = Keyfob.deny("anything")
+    end
+
+    test "create_request/1 still fails loudly" do
+      # Deliberately NOT survivable. There is no failure value in the
+      # behaviour for a write, and inventing success would hand back a token
+      # nothing has stored — a request that cannot be approved, failing later
+      # and further from the cause.
+      assert catch_exit(Keyfob.create_request(meta: %{}))
+    end
+  end
 end

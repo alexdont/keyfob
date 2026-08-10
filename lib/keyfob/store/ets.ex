@@ -37,6 +37,21 @@ defmodule Keyfob.Store.ETS do
     GenServer.call(__MODULE__, {:put, key, value, ttl_ms})
   end
 
+  # `:error` when there is no table, not a raise.
+  #
+  # The behaviour declares `get(key()) :: {:ok, value()} | :error`, and
+  # `:ets.lookup/2` raises ArgumentError on a table that doesn't exist — so
+  # this broke its own contract whenever the store wasn't running: during
+  # startup before this child begins, after it crashes and before the
+  # supervisor restarts it, or in a host that never added it to a supervision
+  # tree at all.
+  #
+  # Callers cannot reasonably be asked to rescue a documented lookup, and they
+  # have nothing better to do with the distinction anyway: "no live entry" and
+  # "cannot reach the store" both mean the token is not actionable, which is
+  # what `:error` already says. Reads are total; writes below still fail
+  # loudly, deliberately — a write that did not happen must never report
+  # success, since that hands out a token nothing has stored.
   @impl Keyfob.Store
   def get(key) do
     case :ets.lookup(@table, key) do
@@ -46,21 +61,43 @@ defmodule Keyfob.Store.ETS do
       [] ->
         :error
     end
+  rescue
+    ArgumentError -> :error
   end
 
   @impl Keyfob.Store
   def update(key, fun) when is_function(fun, 1) do
-    GenServer.call(__MODULE__, {:update, key, fun})
+    call({:update, key, fun}, :error)
   end
 
   @impl Keyfob.Store
   def take(key) do
-    GenServer.call(__MODULE__, {:take, key})
+    call({:take, key}, :error)
   end
 
   @impl Keyfob.Store
   def delete(key) do
-    GenServer.call(__MODULE__, {:delete, key})
+    # An entry in a store that is gone is gone, so `:ok` is the truth here —
+    # and this runs as cleanup after a successful `take`, where exiting would
+    # fail a flow that had already succeeded.
+    call({:delete, key}, :ok)
+  end
+
+  # A call to a store that isn't running exits. For the operations that can
+  # already report failure, that exit is worse than the failure they declare:
+  # `take/1` backs `consume/2`, so an unreachable store crashed the caller
+  # instead of simply not signing anyone in — a 500 where "this link is
+  # invalid or has expired" was the honest answer, and the same outcome.
+  #
+  # `put/3` is deliberately NOT routed through here. It has no failure value
+  # in the behaviour, and inventing `:ok` for a write that did not happen
+  # would hand out a token nothing has stored — a request that cannot be
+  # approved, failing later and further away. Losing the store on a write
+  # should be loud.
+  defp call(message, unreachable) do
+    GenServer.call(__MODULE__, message)
+  catch
+    :exit, _ -> unreachable
   end
 
   ## ── Server ───────────────────────────────────────────────────────────
